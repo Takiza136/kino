@@ -1,67 +1,204 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Film, FolderPlus, HardDrive, Play, RefreshCw, Server } from 'lucide-react';
-import { groupVideosBySeries } from '../lib/parser.mjs';
-import type { VideoRecord } from '../lib/parser.d.mts';
-import { DEFAULT_SKIP_PRESETS, formatSkipDelta } from '../lib/playback.mjs';
-import { KinoLogo } from './components/KinoLogo.tsx';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, RotateCcw } from 'lucide-react';
+import type { VideoRecord, WatchProgressEntry } from '../lib/parser.d.mts';
 import {
-  getServerInfo,
+  computeWatchProgress,
+  DEFAULT_SKIP_PRESETS,
+  formatTimecode,
+} from '../lib/playback.mjs';
+import { DEFAULT_CURATOR_CONFIG, normalizeCuratorConfig } from '../lib/suggestions.mjs';
+import { COPY } from './i18n/copy.ts';
+import type { KinoPersistedState, Lang, ThumbnailMeta } from './types/app.ts';
+import {
   isTauriRuntime,
   loadPersistedState,
   pickVideoFolders,
   savePersistedState,
   scanLibraryFolders,
-  type ServerInfo,
 } from './services/bridge.ts';
+import {
+  buildThumbCacheKey,
+  clearThumbnailCache,
+  extractVideoThumbnail,
+  loadCachedThumbnails,
+  saveThumbnailsBatchToCache,
+} from './services/thumbnails.ts';
+import { TopNav } from './components/TopNav.tsx';
+import { LibraryHome } from './components/LibraryHome.tsx';
+import { FolderManagerModal } from './components/FolderManagerModal.tsx';
 
-interface KinoPersistedSlice {
-  folders: string[];
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+function getInitialLang(): Lang {
+  try {
+    const saved = localStorage.getItem('kino_lang');
+    return saved === 'id' ? 'id' : 'en';
+  } catch {
+    return 'en';
+  }
 }
 
 export function App() {
   const inDesktop = isTauriRuntime();
-  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+
+  const [lang, setLang] = useState<Lang>(getInitialLang);
   const [folders, setFolders] = useState<string[]>([]);
   const [videos, setVideos] = useState<VideoRecord[]>([]);
+  const [watchHistory, setWatchHistory] = useState<Record<string, WatchProgressEntry>>({});
+  const [skipPresets, setSkipPresets] = useState<number[]>([...DEFAULT_SKIP_PRESETS]);
+  const [curatorConfig, setCuratorConfig] = useState(DEFAULT_CURATOR_CONFIG);
+  const [thumbnails, setThumbnails] = useState<Record<string, ThumbnailMeta>>({});
+  const [thumbVersion, setThumbVersion] = useState(0);
+  const [thumbProgress, setThumbProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState('');
   const [activeVideo, setActiveVideo] = useState<VideoRecord | null>(null);
+  const [resumeToast, setResumeToast] = useState<string | null>(null);
+  const [foldersModalOpen, setFoldersModalOpen] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
 
+  const lastSavedTickRef = useRef<number>(0);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const thumbnailsRef = useRef<Record<string, ThumbnailMeta>>({});
+  thumbnailsRef.current = thumbnails;
+
+  const t = COPY[lang];
+
+  // Hydrate persisted app state & IndexedDB thumbnail cache on launch
   useEffect(() => {
-    if (!inDesktop) return;
-    let mounted = true;
+    let active = true;
 
-    Promise.all([getServerInfo(), loadPersistedState<KinoPersistedSlice>()])
-      .then(async ([info, saved]) => {
-        if (!mounted) return;
-        setServerInfo(info);
-        const savedFolders = Array.isArray(saved?.folders) ? saved.folders : [];
-        setFolders(savedFolders);
-        if (savedFolders.length > 0) {
-          setIsScanning(true);
-          const scanned = await scanLibraryFolders(savedFolders);
-          if (mounted) setVideos(scanned);
+    Promise.all([
+      loadCachedThumbnails(),
+      inDesktop ? loadPersistedState<Partial<KinoPersistedState>>() : Promise.resolve(null),
+    ])
+      .then(async ([cachedThumbs, saved]) => {
+        if (!active) return;
+        setThumbnails(cachedThumbs);
+
+        if (saved) {
+          const savedFolders = Array.isArray(saved.folders) ? saved.folders : [];
+          setFolders(savedFolders);
+          if (saved.watchHistory && typeof saved.watchHistory === 'object') {
+            setWatchHistory(saved.watchHistory);
+          }
+          if (Array.isArray(saved.skipPresets) && saved.skipPresets.length > 0) {
+            setSkipPresets(saved.skipPresets);
+          }
+          if (saved.curatorConfig) {
+            setCuratorConfig(normalizeCuratorConfig(saved.curatorConfig));
+          }
+          if (saved.lang === 'en' || saved.lang === 'id') {
+            setLang(saved.lang);
+          }
+
+          if (inDesktop && savedFolders.length > 0) {
+            setIsScanning(true);
+            try {
+              const scanned = await scanLibraryFolders(savedFolders);
+              if (active) setVideos(scanned);
+            } catch (err) {
+              if (active) setStatusError(String(err));
+            } finally {
+              if (active) setIsScanning(false);
+            }
+          }
         }
       })
-      .catch((err) => {
-        if (mounted) setStatusError(String(err));
-      })
       .finally(() => {
-        if (mounted) setIsScanning(false);
+        if (active) setHydrated(true);
       });
 
     return () => {
-      mounted = false;
+      active = false;
     };
   }, [inDesktop]);
 
-  const seriesGroups = useMemo(() => groupVideosBySeries(videos), [videos]);
+  // Persist app state automatically whenever core slices change (debounced)
+  useEffect(() => {
+    if (!hydrated || !inDesktop) return;
+    const payload: KinoPersistedState = {
+      folders,
+      watchHistory,
+      skipPresets,
+      curatorConfig,
+      lang,
+    };
+    const timer = window.setTimeout(() => {
+      savePersistedState(payload).catch(() => {});
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, inDesktop, folders, watchHistory, skipPresets, curatorConfig, lang]);
+
+  // Keep localStorage lang synced for instant reload
+  useEffect(() => {
+    try {
+      localStorage.setItem('kino_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lang]);
+
+  // Gentle single-worker, batched thumbnail extractor (pauses while watching, never stutters UI)
+  useEffect(() => {
+    if (!hydrated || videos.length === 0 || activeVideo) return;
+
+    const missing = videos.filter((v) => !thumbnailsRef.current[buildThumbCacheKey(v)]);
+    if (missing.length === 0) {
+      setThumbProgress(null);
+      return;
+    }
+
+    let cancelled = false;
+    const total = missing.length;
+    setThumbProgress({ done: 0, total });
+
+    const runQueue = async () => {
+      let pendingBatch: ThumbnailMeta[] = [];
+      let lastFlush = Date.now();
+
+      const flush = async (doneCount: number) => {
+        if (pendingBatch.length === 0) return;
+        const batch = pendingBatch;
+        pendingBatch = [];
+        lastFlush = Date.now();
+
+        await saveThumbnailsBatchToCache(batch);
+        if (cancelled) return;
+
+        setThumbnails((prev) => {
+          const next = { ...prev };
+          for (const item of batch) next[item.cacheKey] = item;
+          return next;
+        });
+        setThumbProgress({ done: doneCount, total });
+      };
+
+      for (let i = 0; i < total; i++) {
+        if (cancelled) break;
+        const meta = await extractVideoThumbnail(missing[i]);
+        if (cancelled) break;
+
+        pendingBatch.push(meta);
+        const doneCount = i + 1;
+
+        if (pendingBatch.length >= 6 || Date.now() - lastFlush >= 450 || doneCount === total) {
+          await flush(doneCount);
+        }
+
+        // Yield 80ms so pointer movement and scrolling stay locked at 60 FPS
+        await new Promise((r) => window.setTimeout(r, 80));
+      }
+
+      if (!cancelled) setThumbProgress(null);
+    };
+
+    runQueue();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, videos, activeVideo, thumbVersion]);
 
   const handleAddFolders = async () => {
     setStatusError(null);
@@ -71,8 +208,28 @@ export function App() {
       const merged = [...new Set([...folders, ...picked])];
       setFolders(merged);
       setIsScanning(true);
-      await savePersistedState({ folders: merged });
       const scanned = await scanLibraryFolders(merged);
+      setVideos(scanned);
+    } catch (err) {
+      setStatusError(String(err));
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleRemoveFolder = async (folderToRemove: string) => {
+    const nextFolders = folders.filter((f) => f !== folderToRemove);
+    setFolders(nextFolders);
+    if (activeVideo && activeVideo.rootFolder === folderToRemove) {
+      setActiveVideo(null);
+    }
+    if (nextFolders.length === 0) {
+      setVideos([]);
+      return;
+    }
+    setIsScanning(true);
+    try {
+      const scanned = await scanLibraryFolders(nextFolders);
       setVideos(scanned);
     } catch (err) {
       setStatusError(String(err));
@@ -95,192 +252,207 @@ export function App() {
     }
   };
 
-  const mp4Count = videos.filter((v) => v.extension === '.mp4').length;
-  const mkvCount = videos.filter((v) => v.isMkv).length;
+  const handleClearThumbnails = async () => {
+    await clearThumbnailCache();
+    setThumbnails({});
+    setThumbVersion((v) => v + 1);
+  };
+
+  const recordVideoProgress = useCallback(
+    (videoId: string, currentTime: number, duration: number, force = false) => {
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      const now = Date.now();
+      if (!force && now - lastSavedTickRef.current < 2500) return;
+      lastSavedTickRef.current = now;
+
+      const entry = computeWatchProgress(currentTime, duration, now);
+      setWatchHistory((prev) => ({
+        ...prev,
+        [videoId]: entry,
+      }));
+    },
+    []
+  );
+
+  const handleToggleWatched = useCallback(
+    (video: VideoRecord, durationHint?: number | null) => {
+      setWatchHistory((prev) => {
+        const existing = prev[video.id];
+        if (existing && (existing.isWatched || existing.percent > 0)) {
+          const copy = { ...prev };
+          delete copy[video.id];
+          return copy;
+        }
+        const dur = durationHint && durationHint > 0 ? durationHint : 1440;
+        return {
+          ...prev,
+          [video.id]: computeWatchProgress(dur, dur, Date.now()),
+        };
+      });
+    },
+    []
+  );
+
+  const handleSelectVideo = useCallback((video: VideoRecord) => {
+    setActiveVideo(video);
+    setResumeToast(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleGoHome = () => {
+    if (activeVideo && videoElRef.current) {
+      recordVideoProgress(
+        activeVideo.id,
+        videoElRef.current.currentTime,
+        videoElRef.current.duration,
+        true
+      );
+    }
+    setActiveVideo(null);
+    setResumeToast(null);
+  };
+
+  const activeProgress = activeVideo ? watchHistory[activeVideo.id] : undefined;
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <KinoLogo className="h-7 w-7" />
-            <div className="leading-tight">
-              <span className="text-sm font-semibold tracking-tight">Kino</span>
-              <span className="ml-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                v0.1 · PR #1
-              </span>
-            </div>
-          </div>
+      <TopNav
+        lang={lang}
+        onLangChange={setLang}
+        searchQuery={searchQuery}
+        onSearchChange={(q) => {
+          setSearchQuery(q);
+          if (activeVideo && q.trim().length > 0) setActiveVideo(null);
+        }}
+        folderCount={folders.length}
+        isScanning={isScanning}
+        inDesktop={inDesktop}
+        isWatching={Boolean(activeVideo)}
+        onGoHome={handleGoHome}
+        onOpenFolders={() => setFoldersModalOpen(true)}
+        onRescan={handleRescan}
+        t={t}
+      />
 
-          <div className="flex items-center gap-2">
-            {inDesktop && folders.length > 0 && (
-              <button
-                type="button"
-                onClick={handleRescan}
-                disabled={isScanning}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? 'animate-spin' : ''}`} />
-                <span>Rescan</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleAddFolders}
-              disabled={!inDesktop || isScanning}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#F3F3F5] px-3.5 py-1.5 text-xs font-medium text-[#0F1012] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <FolderPlus className="h-3.5 w-3.5" />
-              <span>Add Video Folder</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-6xl space-y-6 px-5 py-7">
-        {/* Backend Runtime Diagnostic Strip */}
-        <section className="grid gap-3 sm:grid-cols-3">
-          <div className="kino-card p-4">
-            <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-              <span>Desktop Runtime</span>
-              <HardDrive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            </div>
-            <p className="mt-2 font-mono text-sm font-medium">
-              {inDesktop ? 'Tauri v2 · Connected' : 'Browser Preview Mode'}
-            </p>
-            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-              {inDesktop
-                ? 'Native Rust folder scanner active'
-                : 'Launch via npm run tauri:dev for local disk access'}
-            </p>
-          </div>
-
-          <div className="kino-card p-4">
-            <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-              <span>HTTP Range Streamer</span>
-              <Server className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            </div>
-            <p className="mt-2 truncate font-mono text-sm font-medium">
-              {serverInfo ? serverInfo.baseUrl : 'Standby'}
-            </p>
-            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-              206 Partial Content · 64 KB chunk streaming
-            </p>
-          </div>
-
-          <div className="kino-card p-4">
-            <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-              <span>Library Index</span>
-              <Film className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            </div>
-            <p className="mt-2 font-mono text-sm font-medium tabular-nums">
-              {videos.length.toLocaleString()} videos · {seriesGroups.length} folders
-            </p>
-            <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              MP4: {mp4Count} · MKV: {mkvCount} · Skip: {DEFAULT_SKIP_PRESETS.map(formatSkipDelta).join(' ')}
-            </p>
-          </div>
-        </section>
-
-        {statusError && (
+      {statusError && (
+        <div className="mx-auto mt-4 max-w-[1440px] px-4 sm:px-6">
           <div className="rounded-xl border border-rose-900/60 bg-rose-950/30 px-4 py-3 font-mono text-xs text-rose-200">
             {statusError}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Instant Local Stream Test Player (verifies .mp4 / .mkv HTTP Range seeking in PR #1) */}
-        {activeVideo && (
-          <section className="kino-card overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium">{activeVideo.cleanTitle}</p>
-                <p className="truncate font-mono text-[11px] text-[var(--text-muted)]">
-                  {activeVideo.fileName} · {formatFileSize(activeVideo.fileSize)}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveVideo(null)}
-                className="cursor-pointer rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                Close preview
-              </button>
-            </div>
+      {activeVideo ? (
+        <main className="mx-auto max-w-5xl space-y-4 px-4 py-5 sm:px-6">
+          {/* Temporary Watch Preview Surface — PR #3 replaces controls with Kino Custom Player */}
+          <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-black">
             <div className="aspect-video w-full bg-black">
               <video
+                ref={videoElRef}
                 key={activeVideo.id}
                 src={activeVideo.streamUrl}
                 controls
                 autoPlay
                 className="h-full w-full"
+                onLoadedMetadata={(e) => {
+                  const el = e.currentTarget;
+                  const saved = watchHistory[activeVideo.id];
+                  if (saved?.shouldResume && saved.position < el.duration - 8) {
+                    el.currentTime = saved.position;
+                    setResumeToast(t.previewWatch.resumeNotice(formatTimecode(saved.position)));
+                    window.setTimeout(() => setResumeToast(null), 3200);
+                  }
+                }}
+                onTimeUpdate={(e) => {
+                  const el = e.currentTarget;
+                  recordVideoProgress(activeVideo.id, el.currentTime, el.duration, false);
+                }}
+                onPause={(e) => {
+                  const el = e.currentTarget;
+                  recordVideoProgress(activeVideo.id, el.currentTime, el.duration, true);
+                }}
+                onEnded={(e) => {
+                  const el = e.currentTarget;
+                  recordVideoProgress(activeVideo.id, el.duration, el.duration, true);
+                }}
               />
             </div>
-          </section>
-        )}
+          </div>
 
-        {/* Scanned Series List */}
-        {seriesGroups.length === 0 ? (
-          <section className="kino-card flex flex-col items-center justify-center px-6 py-16 text-center">
-            <KinoLogo className="h-11 w-11" />
-            <h1 className="mt-4 text-base font-semibold">
-              Add your downloaded anime or series folder
-            </h1>
-            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
-              Kino scans batch folders locally with Rust, parses episode numbers naturally, and
-              streams gigabyte video files over a private 127.0.0.1 HTTP Range server.
-            </p>
+          <div className="kino-card flex flex-wrap items-start justify-between gap-4 p-4 sm:p-5">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-base font-semibold text-[var(--text-primary)]">
+                  {activeVideo.cleanTitle}
+                </h1>
+                {resumeToast && (
+                  <span className="rounded-md bg-rose-950/60 px-2 py-0.5 font-mono text-[11px] text-rose-300">
+                    {resumeToast}
+                  </span>
+                )}
+              </div>
+              <p className="truncate font-mono text-xs text-[var(--text-muted)]">
+                {activeVideo.folderName} · {activeVideo.fileName}
+              </p>
+              <p className="pt-1 text-xs text-[var(--text-secondary)]">
+                {t.previewWatch.nextPrNote}
+              </p>
+            </div>
+
             <button
               type="button"
-              onClick={handleAddFolders}
-              disabled={!inDesktop}
-              className="mt-5 inline-flex cursor-pointer items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+              onClick={() =>
+                handleToggleWatched(
+                  activeVideo,
+                  videoElRef.current?.duration || thumbnails[buildThumbCacheKey(activeVideo)]?.duration
+                )
+              }
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
             >
-              <FolderPlus className="h-4 w-4" />
-              <span>Select Local Folder</span>
+              {activeProgress?.isWatched ? (
+                <>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>{t.previewWatch.resetProgressBtn}</span>
+                </>
+              ) : (
+                <>
+                  <Check className="h-3.5 w-3.5" />
+                  <span>{t.previewWatch.markWatchedBtn}</span>
+                </>
+              )}
             </button>
-          </section>
-        ) : (
-          <section className="space-y-4">
-            {seriesGroups.map((group) => (
-              <div key={group.id} className="kino-card overflow-hidden">
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
-                  <div>
-                    <h2 className="text-sm font-semibold">{group.name}</h2>
-                    <p className="font-mono text-[11px] text-[var(--text-muted)]">
-                      {group.folderPath}
-                    </p>
-                  </div>
-                  <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                    {group.episodeCount} episodes
-                  </span>
-                </div>
-                <div className="divide-y divide-[var(--border-subtle)]">
-                  {group.videos.slice(0, 12).map((video) => (
-                    <button
-                      key={video.id}
-                      type="button"
-                      onClick={() => setActiveVideo(video)}
-                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-elevated)]"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <Play className="h-3.5 w-3.5 shrink-0 text-rose-500" />
-                        <span className="truncate text-xs font-medium">{video.cleanTitle}</span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                        <span className="uppercase">{video.extension.replace('.', '')}</span>
-                        <span>·</span>
-                        <span>{formatFileSize(video.fileSize)}</span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </section>
-        )}
-      </main>
+          </div>
+        </main>
+      ) : (
+        <LibraryHome
+          videos={videos}
+          folders={folders}
+          thumbnails={thumbnails}
+          watchHistory={watchHistory}
+          searchQuery={searchQuery}
+          onClearSearch={() => setSearchQuery('')}
+          inDesktop={inDesktop}
+          isScanning={isScanning}
+          thumbProgress={thumbProgress}
+          onAddFolders={handleAddFolders}
+          onSelectVideo={handleSelectVideo}
+          onToggleWatched={handleToggleWatched}
+          t={t}
+        />
+      )}
+
+      <FolderManagerModal
+        open={foldersModalOpen}
+        folders={folders}
+        videos={videos}
+        isScanning={isScanning}
+        onClose={() => setFoldersModalOpen(false)}
+        onAddFolders={handleAddFolders}
+        onRemoveFolder={handleRemoveFolder}
+        onRescan={handleRescan}
+        onClearThumbnails={handleClearThumbnails}
+        t={t}
+      />
     </div>
   );
 }
