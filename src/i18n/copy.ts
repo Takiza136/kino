@@ -52,11 +52,41 @@ export interface CopyDictionary {
     closeAria: string;
     videosCount: (count: number) => string;
   };
-  previewWatch: {
+  player: {
+    play: string;
+    pause: string;
+    prevEpisode: string;
+    nextEpisode: string;
+    mute: string;
+    unmute: string;
+    subtitles: string;
+    subtitlesOff: string;
+    noSubtitlesFound: string;
+    speed: string;
+    skipSettings: string;
+    skipSettingsTitle: string;
+    skipSettingsHint: string;
+    addSkipPlaceholder: string;
+    addSkipBtn: string;
+    resetDefaultsBtn: string;
+    theaterMode: string;
+    defaultView: string;
+    enterFullscreen: string;
+    exitFullscreen: string;
+    skipOpLabel: (sec: number) => string;
     resumeNotice: (timecode: string) => string;
-    nextPrNote: string;
+    autoNextLabel: string;
+    autoNextTitle: (seconds: number) => string;
+    playNow: string;
+    cancelAutoNext: string;
     markWatchedBtn: string;
     resetProgressBtn: string;
+    seriesPanelTitle: string;
+    moreFoldersTitle: string;
+    nowPlaying: string;
+    shortcutsHint: string;
+    playbackErrorTitle: string;
+    playbackErrorBody: string;
   };
 }
 
@@ -130,11 +160,42 @@ export const COPY: Record<Lang, CopyDictionary> = {
       closeAria: 'Close modal',
       videosCount: (count) => `${count} ${count === 1 ? 'video' : 'videos'}`,
     },
-    previewWatch: {
+    player: {
+      play: 'Play (Space)',
+      pause: 'Pause (Space)',
+      prevEpisode: 'Previous episode (Shift+P)',
+      nextEpisode: 'Next episode (Shift+N)',
+      mute: 'Mute (M)',
+      unmute: 'Unmute (M)',
+      subtitles: 'Subtitles',
+      subtitlesOff: 'Off',
+      noSubtitlesFound: 'No matching .srt / .vtt file in this folder',
+      speed: 'Playback speed',
+      skipSettings: 'Custom skip buttons',
+      skipSettingsTitle: 'Skip button presets (seconds)',
+      skipSettingsHint: 'Use negative for rewind (e.g. -15) or positive for jump (e.g. 85 for anime OP).',
+      addSkipPlaceholder: 'e.g. -15 or 90',
+      addSkipBtn: 'Add',
+      resetDefaultsBtn: 'Reset defaults',
+      theaterMode: 'Theater mode (T)',
+      defaultView: 'Default view (T)',
+      enterFullscreen: 'Fullscreen (F)',
+      exitFullscreen: 'Exit fullscreen (F / Esc)',
+      skipOpLabel: (sec) => `+${sec}s OP`,
       resumeNotice: (timecode) => `Resumed at ${timecode}`,
-      nextPrNote: 'PR #3 replaces these temporary controls with Kino custom player, Skip OP (+85s), and subtitles.',
+      autoNextLabel: 'Auto-next',
+      autoNextTitle: (seconds) => `Up Next in ${seconds}s`,
+      playNow: 'Play now',
+      cancelAutoNext: 'Cancel',
       markWatchedBtn: 'Mark watched',
       resetProgressBtn: 'Reset progress',
+      seriesPanelTitle: 'Episodes in this folder',
+      moreFoldersTitle: 'More from your folders',
+      nowPlaying: 'Playing',
+      shortcutsHint: 'Space Play · ←/→ ±5s · J/L ±10s · S Skip OP · T Theater · F Fullscreen',
+      playbackErrorTitle: 'Could not decode this video directly',
+      playbackErrorBody:
+        'This file may use a codec not natively supported by WebView2 (e.g. 10-bit HEVC or AC3/DTS audio in MKV). Smart MKV compatibility arrives in PR #5.',
     },
   },
   id: {
@@ -206,11 +267,42 @@ export const COPY: Record<Lang, CopyDictionary> = {
       closeAria: 'Tutup jendela',
       videosCount: (count) => `${count} video`,
     },
-    previewWatch: {
+    player: {
+      play: 'Putar (Spasi)',
+      pause: 'Jeda (Spasi)',
+      prevEpisode: 'Episode sebelumnya (Shift+P)',
+      nextEpisode: 'Episode berikutnya (Shift+N)',
+      mute: 'Bisukan (M)',
+      unmute: 'Aktifkan suara (M)',
+      subtitles: 'Subtitle',
+      subtitlesOff: 'Mati',
+      noSubtitlesFound: 'Tidak ada file .srt / .vtt senama di folder ini',
+      speed: 'Kecepatan putar',
+      skipSettings: 'Atur tombol skip',
+      skipSettingsTitle: 'Preset tombol skip (detik)',
+      skipSettingsHint: 'Pakai minus untuk mundur (mis. -15) atau positif untuk lompat maju (mis. 85 buat skip OP).',
+      addSkipPlaceholder: 'Mis. -15 atau 90',
+      addSkipBtn: 'Tambah',
+      resetDefaultsBtn: 'Reset bawaan',
+      theaterMode: 'Mode Teater (T)',
+      defaultView: 'Tampilan normal (T)',
+      enterFullscreen: 'Layar penuh (F)',
+      exitFullscreen: 'Keluar layar penuh (F / Esc)',
+      skipOpLabel: (sec) => `+${sec}s OP`,
       resumeNotice: (timecode) => `Dilanjutkan dari ${timecode}`,
-      nextPrNote: 'PR #3 mengganti kontrol sementara ini dengan player kustom Kino, tombol Skip OP (+85s), dan subtitle.',
+      autoNextLabel: 'Auto-lanjut',
+      autoNextTitle: (seconds) => `Episode berikutnya dalam ${seconds}d`,
+      playNow: 'Putar sekarang',
+      cancelAutoNext: 'Batal',
       markWatchedBtn: 'Tandai selesai',
       resetProgressBtn: 'Reset progres',
+      seriesPanelTitle: 'Daftar episode di folder ini',
+      moreFoldersTitle: 'Dari folder lainnya',
+      nowPlaying: 'Diputar',
+      shortcutsHint: 'Spasi Putar · ←/→ ±5d · J/L ±10d · S Skip OP · T Teater · F Layar Penuh',
+      playbackErrorTitle: 'Video ini belum bisa didekode langsung',
+      playbackErrorBody:
+        'File ini kemungkinan memakai codec yang tidak didukung WebView2 (misal 10-bit HEVC atau audio AC3/DTS di MKV). Layer kompatibilitas MKV hadir di PR #5.',
     },
   },
 };

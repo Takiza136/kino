@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, RotateCcw } from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { VideoRecord, WatchProgressEntry } from '../lib/parser.d.mts';
-import {
-  computeWatchProgress,
-  DEFAULT_SKIP_PRESETS,
-  formatTimecode,
-} from '../lib/playback.mjs';
+import { computeWatchProgress, DEFAULT_SKIP_PRESETS } from '../lib/playback.mjs';
 import { DEFAULT_CURATOR_CONFIG, normalizeCuratorConfig } from '../lib/suggestions.mjs';
 import { COPY } from './i18n/copy.ts';
 import type { KinoPersistedState, Lang, ThumbnailMeta } from './types/app.ts';
@@ -25,6 +21,7 @@ import {
 } from './services/thumbnails.ts';
 import { TopNav } from './components/TopNav.tsx';
 import { LibraryHome } from './components/LibraryHome.tsx';
+import { WatchView } from './components/WatchView.tsx';
 import { FolderManagerModal } from './components/FolderManagerModal.tsx';
 
 function getInitialLang(): Lang {
@@ -51,14 +48,15 @@ export function App() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeVideo, setActiveVideo] = useState<VideoRecord | null>(null);
-  const [resumeToast, setResumeToast] = useState<string | null>(null);
+  const [autoNext, setAutoNext] = useState(true);
+  const [isTheater, setIsTheater] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [foldersModalOpen, setFoldersModalOpen] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
 
   const lastSavedTickRef = useRef<number>(0);
-  const videoElRef = useRef<HTMLVideoElement | null>(null);
   const thumbnailsRef = useRef<Record<string, ThumbnailMeta>>({});
   thumbnailsRef.current = thumbnails;
 
@@ -186,7 +184,6 @@ export function App() {
           await flush(doneCount);
         }
 
-        // Yield 80ms so pointer movement and scrolling stay locked at 60 FPS
         await new Promise((r) => window.setTimeout(r, 80));
       }
 
@@ -199,6 +196,19 @@ export function App() {
       cancelled = true;
     };
   }, [hydrated, videos, activeVideo, thumbVersion]);
+
+  const exitDesktopFullscreen = useCallback(async () => {
+    setIsFullscreen(false);
+    if (inDesktop) {
+      try {
+        await getCurrentWindow().setFullscreen(false);
+      } catch {
+        // ignore
+      }
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }, [inDesktop]);
 
   const handleAddFolders = async () => {
     setStatusError(null);
@@ -221,6 +231,7 @@ export function App() {
     const nextFolders = folders.filter((f) => f !== folderToRemove);
     setFolders(nextFolders);
     if (activeVideo && activeVideo.rootFolder === folderToRemove) {
+      await exitDesktopFullscreen();
       setActiveVideo(null);
     }
     if (nextFolders.length === 0) {
@@ -295,46 +306,40 @@ export function App() {
 
   const handleSelectVideo = useCallback((video: VideoRecord) => {
     setActiveVideo(video);
-    setResumeToast(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const handleGoHome = () => {
-    if (activeVideo && videoElRef.current) {
-      recordVideoProgress(
-        activeVideo.id,
-        videoElRef.current.currentTime,
-        videoElRef.current.duration,
-        true
-      );
-    }
+  const handleGoHome = useCallback(async () => {
+    await exitDesktopFullscreen();
     setActiveVideo(null);
-    setResumeToast(null);
-  };
-
-  const activeProgress = activeVideo ? watchHistory[activeVideo.id] : undefined;
+  }, [exitDesktopFullscreen]);
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <TopNav
-        lang={lang}
-        onLangChange={setLang}
-        searchQuery={searchQuery}
-        onSearchChange={(q) => {
-          setSearchQuery(q);
-          if (activeVideo && q.trim().length > 0) setActiveVideo(null);
-        }}
-        folderCount={folders.length}
-        isScanning={isScanning}
-        inDesktop={inDesktop}
-        isWatching={Boolean(activeVideo)}
-        onGoHome={handleGoHome}
-        onOpenFolders={() => setFoldersModalOpen(true)}
-        onRescan={handleRescan}
-        t={t}
-      />
+      {!isFullscreen && (
+        <TopNav
+          lang={lang}
+          onLangChange={setLang}
+          searchQuery={searchQuery}
+          onSearchChange={(q) => {
+            setSearchQuery(q);
+            if (activeVideo && q.trim().length > 0) {
+              exitDesktopFullscreen();
+              setActiveVideo(null);
+            }
+          }}
+          folderCount={folders.length}
+          isScanning={isScanning}
+          inDesktop={inDesktop}
+          isWatching={Boolean(activeVideo)}
+          onGoHome={handleGoHome}
+          onOpenFolders={() => setFoldersModalOpen(true)}
+          onRescan={handleRescan}
+          t={t}
+        />
+      )}
 
-      {statusError && (
+      {statusError && !isFullscreen && (
         <div className="mx-auto mt-4 max-w-[1440px] px-4 sm:px-6">
           <div className="rounded-xl border border-rose-900/60 bg-rose-950/30 px-4 py-3 font-mono text-xs text-rose-200">
             {statusError}
@@ -343,86 +348,25 @@ export function App() {
       )}
 
       {activeVideo ? (
-        <main className="mx-auto max-w-5xl space-y-4 px-4 py-5 sm:px-6">
-          {/* Temporary Watch Preview Surface — PR #3 replaces controls with Kino Custom Player */}
-          <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-black">
-            <div className="aspect-video w-full bg-black">
-              <video
-                ref={videoElRef}
-                key={activeVideo.id}
-                src={activeVideo.streamUrl}
-                controls
-                autoPlay
-                className="h-full w-full"
-                onLoadedMetadata={(e) => {
-                  const el = e.currentTarget;
-                  const saved = watchHistory[activeVideo.id];
-                  if (saved?.shouldResume && saved.position < el.duration - 8) {
-                    el.currentTime = saved.position;
-                    setResumeToast(t.previewWatch.resumeNotice(formatTimecode(saved.position)));
-                    window.setTimeout(() => setResumeToast(null), 3200);
-                  }
-                }}
-                onTimeUpdate={(e) => {
-                  const el = e.currentTarget;
-                  recordVideoProgress(activeVideo.id, el.currentTime, el.duration, false);
-                }}
-                onPause={(e) => {
-                  const el = e.currentTarget;
-                  recordVideoProgress(activeVideo.id, el.currentTime, el.duration, true);
-                }}
-                onEnded={(e) => {
-                  const el = e.currentTarget;
-                  recordVideoProgress(activeVideo.id, el.duration, el.duration, true);
-                }}
-              />
-            </div>
-          </div>
-
-          <div className="kino-card flex flex-wrap items-start justify-between gap-4 p-4 sm:p-5">
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-base font-semibold text-[var(--text-primary)]">
-                  {activeVideo.cleanTitle}
-                </h1>
-                {resumeToast && (
-                  <span className="rounded-md bg-rose-950/60 px-2 py-0.5 font-mono text-[11px] text-rose-300">
-                    {resumeToast}
-                  </span>
-                )}
-              </div>
-              <p className="truncate font-mono text-xs text-[var(--text-muted)]">
-                {activeVideo.folderName} · {activeVideo.fileName}
-              </p>
-              <p className="pt-1 text-xs text-[var(--text-secondary)]">
-                {t.previewWatch.nextPrNote}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                handleToggleWatched(
-                  activeVideo,
-                  videoElRef.current?.duration || thumbnails[buildThumbCacheKey(activeVideo)]?.duration
-                )
-              }
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
-            >
-              {activeProgress?.isWatched ? (
-                <>
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>{t.previewWatch.resetProgressBtn}</span>
-                </>
-              ) : (
-                <>
-                  <Check className="h-3.5 w-3.5" />
-                  <span>{t.previewWatch.markWatchedBtn}</span>
-                </>
-              )}
-            </button>
-          </div>
-        </main>
+        <WatchView
+          video={activeVideo}
+          allVideos={videos}
+          thumbnails={thumbnails}
+          watchHistory={watchHistory}
+          skipPresets={skipPresets}
+          onUpdateSkipPresets={setSkipPresets}
+          autoNext={autoNext}
+          onToggleAutoNext={() => setAutoNext((v) => !v)}
+          isTheater={isTheater}
+          onToggleTheater={() => setIsTheater((v) => !v)}
+          isFullscreen={isFullscreen}
+          onFullscreenChange={setIsFullscreen}
+          onSelectVideo={handleSelectVideo}
+          onRecordProgress={recordVideoProgress}
+          onToggleWatched={handleToggleWatched}
+          onBackToLibrary={handleGoHome}
+          t={t}
+        />
       ) : (
         <LibraryHome
           videos={videos}

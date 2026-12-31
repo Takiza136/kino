@@ -40,6 +40,16 @@ body,
   contain-intrinsic-size: 280px 236px;
 }
 
+/* Crisp readable WebVTT subtitles */
+video::cue {
+  background-color: rgba(10, 10, 12, 0.78);
+  color: #f8f8fa;
+  font-family: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  font-size: 1.05em;
+  line-height: 1.4;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
 /* Subtle dark scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
